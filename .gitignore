@@ -3,3 +3,4 @@ target/
 *.bin
 # built by build.sh / CI
 web/buddhabrot.wasm
+.DS_Store
