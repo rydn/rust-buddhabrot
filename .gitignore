@@ -1,0 +1,5 @@
+target/
+*.ppm
+*.bin
+# built by build.sh / CI
+web/buddhabrot.wasm
