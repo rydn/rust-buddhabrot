@@ -43,15 +43,28 @@ impl View {
         }
     }
 
-    /// The default framing for any aspect ratio: the seated figure (a box
-    /// 3.85 units tall on the real axis by 2.89 wide on the imaginary axis)
-    /// is fitted inside the canvas, so portrait crops tight and landscape
-    /// leaves dark space either side.
-    pub fn buddha(w: usize, h: usize) -> Self {
+    /// Centre of the home view.
+    pub const HOME_RE: f64 = -0.36;
+    pub const HOME_IM: f64 = 0.0;
+
+    /// Real-axis span of the home view for any aspect ratio: the seated
+    /// figure (a box 3.85 units tall on the real axis by 2.89 wide on the
+    /// imaginary axis) fits inside the canvas, so portrait crops tight and
+    /// landscape leaves dark space either side.
+    pub fn home_span(w: usize, h: usize) -> f64 {
         const BODY_RE: f64 = 3.85;
         const BODY_IM: f64 = BODY_RE * 0.75;
-        let span_re = BODY_RE.max(BODY_IM * h as f64 / w as f64);
-        View::new(w, h, -0.36, 0.0, span_re)
+        BODY_RE.max(BODY_IM * h as f64 / w as f64)
+    }
+
+    /// The home framing.
+    pub fn buddha(w: usize, h: usize) -> Self {
+        View::new(w, h, Self::HOME_RE, Self::HOME_IM, Self::home_span(w, h))
+    }
+
+    /// A zoomed/panned view: `zoom` is relative to the home framing.
+    pub fn explore(w: usize, h: usize, center_re: f64, center_im: f64, zoom: f64) -> Self {
+        View::new(w, h, center_re, center_im, Self::home_span(w, h) / zoom)
     }
 
     /// The pixels that orbit points can actually land on. Plotted points

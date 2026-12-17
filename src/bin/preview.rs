@@ -1,6 +1,6 @@
 //! Native, multi-threaded preview — handy for tuning the look without a browser.
 //!
-//!   preview sample <seconds> <width> <hist.bin> [max_iter] [min_iter] [height]
+//!   preview sample <seconds> <width> <hist.bin> [max_iter] [min_iter] [height] [re] [im] [zoom]
 //!   preview grade  <hist.bin> <out.ppm> [key=value ...]
 //!
 //! `grade` keys: exposure gamma glow radius w0 w1 w2 sat black heat
@@ -22,13 +22,17 @@ fn main() {
 }
 
 fn sample(args: &[String]) {
-    let secs: f64 = args[0].parse().unwrap();
-    let w: usize = args[1].parse().unwrap();
+    let num = |i: usize, d: f64| args.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(d);
+    let secs = num(0, 10.0);
+    let w = num(1, 600.0) as usize;
     let out = &args[2];
-    let max_iter: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5000);
-    let min_iter: u32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(16);
-    let h: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(w * 4 / 3);
-    let view = View::buddha(w, h);
+    let max_iter = num(3, 5000.0) as u32;
+    let min_iter = num(4, 16.0) as u32;
+    let h = num(5, (w * 4 / 3) as f64) as usize;
+    let (cre, cim, zoom) = (num(6, View::HOME_RE), num(7, View::HOME_IM), num(8, 1.0));
+    // UNIFORM=1 forces uniform sampling even when zoomed (bias check for MH).
+    let explore = zoom > 1.5 && std::env::var("UNIFORM").is_err();
+    let view = View::explore(w, h, cre, cim, zoom);
     let cfg = SamplerConfig::from_max_iter(max_iter, min_iter);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
 
@@ -37,49 +41,38 @@ fn sample(args: &[String]) {
     let handles: Vec<_> = (0..threads)
         .map(|t| {
             std::thread::spawn(move || {
-                let mut s = Sampler::new(view, cfg, 0xB0DD_7A + t as u64 * 7919);
-                if t == 0 {
-                    eprintln!("grid: {} cells, built in {:?}", s.grid_cells(), t0.elapsed());
-                }
-                let mut total = vec![0u32; s.hist.len()];
-                let (mut samples, mut orbits, mut points) = (0, 0, 0);
+                let mut s = Sampler::new(view, cfg, 0xB0DD_7A + t as u64 * 7919, explore);
                 while Instant::now() < deadline {
                     s.run(20_000);
-                    if s.full || Instant::now() >= deadline {
-                        for (a, b) in total.iter_mut().zip(&s.hist) {
-                            *a += *b as u32;
-                        }
-                        samples += s.samples;
-                        orbits += s.orbits;
-                        points += s.points;
-                        s.clear();
-                    }
                 }
-                (total, samples, orbits, points)
+                s
             })
         })
         .collect();
 
-    let mut total = vec![0u32; 3 * view.plot_rect().area()];
+    let mut total = vec![0f32; 3 * view.plot_rect().area()];
     let (mut samples, mut orbits, mut points) = (0u64, 0u64, 0u64);
     for h in handles {
-        let (hist, s, o, p) = h.join().unwrap();
-        for (a, b) in total.iter_mut().zip(&hist) {
+        let s = h.join().unwrap();
+        for (a, b) in total.iter_mut().zip(&s.hist) {
             *a += b;
         }
-        samples += s;
-        orbits += o;
-        points += p;
+        samples += s.samples;
+        orbits += s.orbits;
+        points += s.points;
     }
     let el = t0.elapsed().as_secs_f64();
     eprintln!(
-        "{threads} threads, {el:.1}s: {samples} samples, {orbits} orbits ({:.0}% useful), {:.1}M pts/s",
-        100.0 * orbits as f64 / samples as f64,
+        "{threads} threads, {el:.1}s, {}: {samples} samples, {orbits} orbits, {:.1}M pts/s",
+        if explore { "MH" } else { "uniform" },
         points as f64 / el / 1e6
     );
     let mut f = std::io::BufWriter::new(std::fs::File::create(out).unwrap());
     f.write_all(&(w as u32).to_le_bytes()).unwrap();
     f.write_all(&(h as u32).to_le_bytes()).unwrap();
+    for v in [cre, cim, zoom] {
+        f.write_all(&v.to_le_bytes()).unwrap();
+    }
     for v in total {
         f.write_all(&v.to_le_bytes()).unwrap();
     }
@@ -90,7 +83,9 @@ fn grade(args: &[String]) {
     std::fs::File::open(&args[0]).unwrap().read_to_end(&mut bytes).unwrap();
     let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     let h = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    let hist: Vec<u32> = bytes[8..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let f64_at = |o: usize| f64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+    let (cre, cim, zoom) = (f64_at(8), f64_at(16), f64_at(24));
+    let hist: Vec<f32> = bytes[32..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
 
     let mut p = RenderParams::default();
     for kv in &args[2..] {
@@ -111,7 +106,7 @@ fn grade(args: &[String]) {
         }
     }
 
-    let mut r = Renderer::new(View::buddha(w, h));
+    let mut r = Renderer::new(View::explore(w, h, cre, cim, zoom));
     r.add(&hist);
     let t = Instant::now();
     let rgba = r.render(&p).to_vec();

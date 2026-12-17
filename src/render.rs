@@ -67,7 +67,8 @@ const ANCHORS: &[(f64, f64, Rgb)] = &[
 const HOT: Rgb = [1.0, 0.22, 0.18];
 const WHITE: Rgb = [1.0, 1.0, 1.0];
 const DOWN: usize = 4;
-const CURVE_LUT: usize = 1 << 16;
+const CURVE_LUT: usize = 1 << 14;
+const CURVE_MAX: f32 = 4.0;
 const TONE_LUT: usize = 4096;
 const TONE_MAX: f32 = 12.0;
 
@@ -95,9 +96,9 @@ pub struct Renderer {
     /// Everything below except `rgba` covers only this rectangle; the rest
     /// of the frame is always black.
     pub rect: Rect,
-    pub acc: Vec<u32>,
+    pub acc: Vec<f32>,
     /// Staging buffer JS writes worker deltas into.
-    pub input: Vec<u16>,
+    pub input: Vec<f32>,
     field: Vec<Rgb>,
     lin: Vec<Rgb>,
     small: Vec<Rgb>,
@@ -129,8 +130,8 @@ impl Renderer {
         Renderer {
             view,
             rect,
-            acc: vec![0; BANDS * w * h],
-            input: vec![0; BANDS * w * h],
+            acc: vec![0.0; BANDS * w * h],
+            input: vec![0.0; BANDS * w * h],
             field,
             lin: vec![[0.0; 3]; w * h],
             small: vec![[0.0; 3]; sw * sh],
@@ -145,20 +146,20 @@ impl Renderer {
     }
 
     pub fn reset(&mut self) {
-        self.acc.fill(0);
+        self.acc.fill(0.0);
     }
 
     /// Adds the staging buffer into the accumulator.
     pub fn accumulate(&mut self) {
         for (a, &d) in self.acc.iter_mut().zip(&self.input) {
-            *a = a.wrapping_add(d as u32);
+            *a += d;
         }
     }
 
     /// Adds a rect-sized delta (native preview).
-    pub fn add(&mut self, delta: &[u32]) {
+    pub fn add(&mut self, delta: &[f32]) {
         for (a, &d) in self.acc.iter_mut().zip(delta) {
-            *a = a.wrapping_add(d);
+            *a += d;
         }
     }
 
@@ -168,13 +169,13 @@ impl Renderer {
         let plane = self.rect.area();
         let band = &self.acc[k * plane..(k + 1) * plane];
         let stride = (plane / 65_536).max(1);
-        let mut vals: Vec<u32> = band.iter().step_by(stride).copied().filter(|&v| v > 0).collect();
+        let mut vals: Vec<f32> = band.iter().step_by(stride).copied().filter(|&v| v > 0.0).collect();
         if vals.is_empty() {
             return 1.0;
         }
         let idx = ((vals.len() as f64 * 0.995) as usize).min(vals.len() - 1);
-        let (_, v, _) = vals.select_nth_unstable(idx);
-        (*v as f32).max(1.0)
+        let (_, v, _) = vals.select_nth_unstable_by(idx, f32::total_cmp);
+        v.max(f32::MIN_POSITIVE)
     }
 
     pub fn render(&mut self, p: &RenderParams) -> &[u8] {
@@ -183,21 +184,24 @@ impl Renderer {
         let (full_w, x0, y0) = (self.view.w, self.rect.x0, self.rect.y0);
         let gamma = p.gamma.max(0.05);
 
-        // Density curve per band: (count / norm)^gamma * weight. Counts below
-        // the LUT size (the vast majority) skip the powf.
+        // Density curve per band: (density / norm)^gamma, via an interpolated
+        // LUT over [0, CURVE_MAX] (nearly all pixels) to skip the powf.
         let mut scale = [0.0f32; BANDS];
         for (k, s) in scale.iter_mut().enumerate() {
-            *s = 1.0 / self.band_norm(k).powf(gamma);
+            *s = 1.0 / self.band_norm(k);
         }
         for (i, c) in self.curve.iter_mut().enumerate() {
-            *c = (i as f32).powf(gamma);
+            *c = (i as f32 * (CURVE_MAX / (CURVE_LUT - 1) as f32)).powf(gamma);
         }
         let curve = &self.curve;
-        let dens = |count: u32| -> f32 {
-            if (count as usize) < CURVE_LUT {
-                curve[count as usize]
+        let lut_k = (CURVE_LUT - 1) as f32 / CURVE_MAX;
+        let dens = |x: f32| -> f32 {
+            let pos = x * lut_k;
+            if pos < (CURVE_LUT - 1) as f32 {
+                let i = pos as usize;
+                curve[i] + (curve[i + 1] - curve[i]) * (pos - i as f32)
             } else {
-                (count as f32).powf(gamma)
+                x.powf(gamma)
             }
         };
         let black = p.black.clamp(0.0, 0.95);
@@ -208,11 +212,11 @@ impl Renderer {
         let (a1, a2) = rest.split_at(plane);
         for i in 0..plane {
             let (c0, c1, c2) = (a0[i], a1[i], a2[i]);
-            if c0 | c1 | c2 == 0 {
+            if c0 + c1 + c2 == 0.0 {
                 self.lin[i] = [0.0; 3];
                 continue;
             }
-            let (d0, d1, d2) = (dens(c0) * scale[0], dens(c1) * scale[1], dens(c2) * scale[2]);
+            let (d0, d1, d2) = (dens(c0 * scale[0]), dens(c1 * scale[1]), dens(c2 * scale[2]));
             let v0 = level(d0, 1.0, p.weights[0]);
             let v1 = level(d1, 1.0, p.weights[1]);
             let v2 = level(d2, 1.0, p.weights[2]);

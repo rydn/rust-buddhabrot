@@ -12,6 +12,9 @@
 //!     bail out long before max_iter.
 //!  5. Each orbit is iterated once and stored, then replayed into the
 //!     histogram only if it escaped inside the plotted iteration window.
+//!
+//! Zoomed-in views use Metropolis-Hastings instead (see `Chain`), since
+//! uniformly drawn orbits almost never cross a small view.
 
 use crate::rng::Rng;
 use crate::view::{Rect, View};
@@ -92,7 +95,10 @@ fn iterate<const STORE: bool>(
 /// Cells of the c-plane (upper half only) worth sampling.
 pub struct Grid {
     cells: Vec<u32>,
+    /// Membership bitmap over the whole grid (for MH proposals).
+    kept: Vec<bool>,
     gw: u32,
+    gh: u32,
     re0: f64,
     im0: f64,
     cell: f64,
@@ -138,6 +144,7 @@ impl Grid {
 
         // Dilate by one cell so thin boundary features between samples survive.
         let mut cells = Vec::new();
+        let mut kept = vec![false; gw * gh];
         for gy in 0..gh {
             for gx in 0..gw {
                 let mut any = false;
@@ -151,10 +158,11 @@ impl Grid {
                 }
                 if any {
                     cells.push((gy * gw + gx) as u32);
+                    kept[gy * gw + gx] = true;
                 }
             }
         }
-        Grid { cells, gw: gw as u32, re0: Self::RE0, im0: Self::IM0, cell: Self::CELL }
+        Grid { cells, kept, gw: gw as u32, gh: gh as u32, re0: Self::RE0, im0: Self::IM0, cell: Self::CELL }
     }
 
     #[inline(always)]
@@ -170,11 +178,101 @@ impl Grid {
     pub fn len(&self) -> usize {
         self.cells.len()
     }
+
+    /// Whether `c` (with Im c >= 0) lies in a sampled cell.
+    #[inline(always)]
+    pub fn contains(&self, cr: f64, ci: f64) -> bool {
+        let gx = ((cr - self.re0) / self.cell).floor();
+        let gy = ((ci - self.im0) / self.cell).floor();
+        gx >= 0.0
+            && gy >= 0.0
+            && (gx as u32) < self.gw
+            && (gy as u32) < self.gh
+            && self.kept[gy as usize * self.gw as usize + gx as usize]
+    }
 }
 
-/// Largest max_iter accepted: one orbit adds at most 2 * max_iter hits to a
-/// pixel, which must stay below the u16 range (see `Sampler::full`).
-pub const MAX_ITER_LIMIT: u32 = 30_000;
+/// Probability that an exploring (MH) step proposes a fresh c from the
+/// grid instead of perturbing the current one; keeps the chain ergodic.
+const GLOBAL_JUMP: f64 = 0.1;
+
+#[inline(always)]
+fn band_of(cfg: &SamplerConfig, escape: u32) -> usize {
+    if escape < cfg.band1 {
+        0
+    } else if escape < cfg.band2 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Precomputed pixel mapping for the plot rectangle.
+#[derive(Clone, Copy)]
+struct Mapper {
+    re_min: f64,
+    im_min: f64,
+    scale: f64,
+    ox: f64,
+    oy: f64,
+    wf: f64,
+    hf: f64,
+    w: usize,
+}
+
+impl Mapper {
+    fn new(view: &View, rect: &Rect) -> Self {
+        Mapper {
+            re_min: view.re_min,
+            im_min: view.im_min,
+            scale: view.scale,
+            ox: rect.x0 as f64,
+            oy: rect.y0 as f64,
+            wf: rect.w as f64,
+            hf: rect.h as f64,
+            w: rect.w,
+        }
+    }
+
+    /// Calls `f(index)` for each in-rect pixel the orbit (and its mirror
+    /// image across the real axis) touches.
+    #[inline(always)]
+    fn each(&self, orbit: &[(f64, f64)], mut f: impl FnMut(usize)) {
+        for &(x, y) in orbit {
+            let fy = (x - self.re_min) * self.scale - self.oy;
+            if !(fy >= 0.0 && fy < self.hf) {
+                continue;
+            }
+            let row = fy as usize * self.w;
+            let fx = (y - self.im_min) * self.scale - self.ox;
+            if fx >= 0.0 && fx < self.wf {
+                f(row + fx as usize);
+            }
+            let fx = (-y - self.im_min) * self.scale - self.ox;
+            if fx >= 0.0 && fx < self.wf {
+                f(row + fx as usize);
+            }
+        }
+    }
+}
+
+/// Metropolis-Hastings state for zoomed views, where almost every uniformly
+/// drawn orbit misses the view. The chain samples c with probability
+/// proportional to its contribution (orbit points landing in view) and each
+/// visit deposits weight 1/contribution, so the image stays an unbiased
+/// estimate of the true density, up to a global scale.
+struct Chain {
+    c: (f64, f64),
+    contrib: u32,
+    /// Number of steps the chain has stayed at `c`, deposited when it leaves.
+    mult: u32,
+    band: usize,
+    len: usize,
+    orbit: Vec<(f64, f64)>,
+    sigma: f64,
+    tries: u32,
+    accepts: u32,
+}
 
 pub struct Sampler {
     pub view: View,
@@ -182,34 +280,47 @@ pub struct Sampler {
     pub cfg: SamplerConfig,
     rng: Rng,
     grid: Grid,
+    map: Mapper,
     orbit: Vec<(f64, f64)>,
-    /// BANDS consecutive planes of hit counts over `rect`. u16 halves the
-    /// memory and transfer size of each delta; see `full`.
-    pub hist: Vec<u16>,
-    /// Set once some pixel passes `65535 - 2 * max_iter`. `run` stops right
-    /// after the orbit that crossed it, so nothing can wrap: the caller must
-    /// flush (copy out + `clear`) before running again.
-    pub full: bool,
+    chain: Option<Chain>,
+    /// BANDS consecutive planes of (weighted) hit density over `rect`.
+    pub hist: Vec<f32>,
     pub samples: u64,
     pub orbits: u64,
     pub points: u64,
 }
 
 impl Sampler {
-    pub fn new(view: View, mut cfg: SamplerConfig, seed: u64) -> Self {
-        cfg.max_iter = cfg.max_iter.min(MAX_ITER_LIMIT);
+    /// `explore` switches from uniform sampling to Metropolis-Hastings,
+    /// which is what makes zoomed-in views converge.
+    pub fn new(view: View, cfg: SamplerConfig, seed: u64, explore: bool) -> Self {
         let mut rng = Rng::new(seed);
         let grid = Grid::build(&cfg, &mut rng);
         let rect = view.plot_rect();
+        let n = cfg.max_iter as usize + 1;
+        let chain = explore.then(|| Chain {
+            c: (0.0, 0.0),
+            contrib: 0,
+            mult: 0,
+            band: 0,
+            len: 0,
+            orbit: vec![(0.0, 0.0); n],
+            // Start with a perturbation a few view-pixels wide in c-space;
+            // the step size then adapts towards ~25% acceptance.
+            sigma: 4.0 / view.scale,
+            tries: 0,
+            accepts: 0,
+        });
         Sampler {
             view,
             rect,
             cfg,
             rng,
             grid,
-            orbit: vec![(0.0, 0.0); cfg.max_iter as usize + 1],
-            hist: vec![0; BANDS * rect.area()],
-            full: false,
+            map: Mapper::new(&view, &rect),
+            orbit: vec![(0.0, 0.0); n],
+            chain,
+            hist: vec![0.0; BANDS * rect.area()],
             samples: 0,
             orbits: 0,
             points: 0,
@@ -221,80 +332,125 @@ impl Sampler {
     }
 
     pub fn clear(&mut self) {
-        self.hist.fill(0);
-        self.full = false;
+        self.hist.fill(0.0);
         self.samples = 0;
         self.orbits = 0;
         self.points = 0;
     }
 
-    /// Draws up to `n` candidate c values; returns how many produced plotted
-    /// orbits. Returns early when `full` becomes set.
+    /// Runs `n` sampling steps; returns how many orbits were deposited.
     pub fn run(&mut self, n: u32) -> u32 {
-        if self.full {
-            return 0;
+        if self.chain.is_some() {
+            self.run_chain(n)
+        } else {
+            self.run_uniform(n)
         }
-        let cfg = self.cfg;
-        let View { re_min, im_min, scale, .. } = self.view;
-        let Rect { x0, y0, w, h } = self.rect;
-        let (wf, hf) = (w as f64, h as f64);
-        // Pixel offsets of the rect, folded into the origin.
-        let (ox, oy) = (x0 as f64, y0 as f64);
-        let plane = w * h;
-        let limit = (u16::MAX as u32 - 2 * cfg.max_iter) as u16;
-        let mut plotted = 0u32;
-        let mut drawn = 0u32;
+    }
 
-        while drawn < n {
-            drawn += 1;
+    /// Iterates c into `orbit`; returns (in-disc length, band) for orbits that
+    /// escape within the plotted iteration window.
+    #[inline(always)]
+    fn trace(cfg: &SamplerConfig, cr: f64, ci: f64, orbit: &mut [(f64, f64)]) -> Option<(usize, usize)> {
+        if in_main_bulbs(cr, ci) {
+            return None;
+        }
+        let k = iterate::<true>(cr, ci, cfg.max_iter, orbit)?;
+        let escape = k + 1;
+        if escape < cfg.min_iter {
+            return None;
+        }
+        Some((k as usize, band_of(cfg, escape)))
+    }
+
+    fn run_uniform(&mut self, n: u32) -> u32 {
+        let cfg = self.cfg;
+        let plane = self.rect.area();
+        let mut plotted = 0u32;
+        for _ in 0..n {
             let (cr, ci) = self.grid.sample(&mut self.rng);
-            if in_main_bulbs(cr, ci) {
+            let Some((k, band)) = Self::trace(&cfg, cr, ci, &mut self.orbit) else {
                 continue;
-            }
-            let Some(k) = iterate::<true>(cr, ci, cfg.max_iter, &mut self.orbit) else {
-                continue;
-            };
-            let escape = k + 1;
-            if escape < cfg.min_iter {
-                continue;
-            }
-            let band = if escape < cfg.band1 {
-                0
-            } else if escape < cfg.band2 {
-                1
-            } else {
-                2
             };
             let hist = &mut self.hist[band * plane..(band + 1) * plane];
-            let mut peak = 0u16;
-            for &(x, y) in &self.orbit[..k as usize] {
-                let fy = (x - re_min) * scale - oy;
-                if !(fy >= 0.0 && fy < hf) {
-                    continue;
-                }
-                let row = fy as usize * w;
-                let fx = (y - im_min) * scale - ox;
-                if fx >= 0.0 && fx < wf {
-                    let p = &mut hist[row + fx as usize];
-                    *p += 1;
-                    peak = peak.max(*p);
-                }
-                let fx = (-y - im_min) * scale - ox;
-                if fx >= 0.0 && fx < wf {
-                    let p = &mut hist[row + fx as usize];
-                    *p += 1;
-                    peak = peak.max(*p);
-                }
-            }
+            self.map.each(&self.orbit[..k], |i| hist[i] += 1.0);
             plotted += 1;
             self.points += 2 * k as u64;
-            if peak > limit {
-                self.full = true;
-                break;
-            }
         }
-        self.samples += drawn as u64;
+        self.samples += n as u64;
         self.orbits += plotted as u64;
         plotted
+    }
+
+    fn run_chain(&mut self, n: u32) -> u32 {
+        let cfg = self.cfg;
+        let plane = self.rect.area();
+        let map = self.map;
+        let mut chain = self.chain.take().expect("chain");
+        let mut deposited = 0u32;
+
+        for _ in 0..n {
+            // Propose: a global jump from the grid, or a gaussian step
+            // (reflected into the upper half plane, which keeps it symmetric).
+            let global = chain.contrib == 0 || self.rng.f64() < GLOBAL_JUMP;
+            let (cr, ci) = if global {
+                self.grid.sample(&mut self.rng)
+            } else {
+                let (dr, di) = self.rng.gauss2();
+                (chain.c.0 + dr * chain.sigma, (chain.c.1 + di * chain.sigma).abs())
+            };
+            let mut contrib = 0u32;
+            let mut traced = None;
+            if global || self.grid.contains(cr, ci) {
+                if let Some((k, band)) = Self::trace(&cfg, cr, ci, &mut self.orbit) {
+                    map.each(&self.orbit[..k], |_| contrib += 1);
+                    traced = Some((k, band));
+                }
+            }
+
+            let accept = contrib > 0
+                && (chain.contrib == 0
+                    || contrib >= chain.contrib
+                    || self.rng.f64() * (chain.contrib as f64) < contrib as f64);
+            if !global {
+                chain.tries += 1;
+                chain.accepts += accept as u32;
+                if chain.tries == 256 {
+                    let rate = chain.accepts as f64 / 256.0;
+                    if rate > 0.35 {
+                        chain.sigma *= 1.5;
+                    } else if rate < 0.15 {
+                        chain.sigma /= 1.5;
+                    }
+                    chain.sigma = chain.sigma.clamp(1e-12, 0.05);
+                    chain.tries = 0;
+                    chain.accepts = 0;
+                }
+            }
+
+            if accept {
+                // Leave the current state: deposit its accumulated visits.
+                if chain.contrib > 0 {
+                    let wgt = chain.mult as f32 / chain.contrib as f32;
+                    let hist = &mut self.hist[chain.band * plane..(chain.band + 1) * plane];
+                    map.each(&chain.orbit[..chain.len], |i| hist[i] += wgt);
+                    self.points += chain.contrib as u64;
+                    deposited += 1;
+                }
+                let (k, band) = traced.expect("accepted orbit was traced");
+                std::mem::swap(&mut chain.orbit, &mut self.orbit);
+                chain.c = (cr, ci);
+                chain.contrib = contrib;
+                chain.band = band;
+                chain.len = k;
+                chain.mult = 1;
+            } else if chain.contrib > 0 {
+                chain.mult += 1;
+            }
+        }
+
+        self.chain = Some(chain);
+        self.samples += n as u64;
+        self.orbits += deposited as u64;
+        deposited
     }
 }

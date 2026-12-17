@@ -15,15 +15,28 @@ red long-orbit hot spots.
   periodicity checking. Hits go into three histograms by escape time
   (cloud / filaments / core).
 - **Parallelism** (`web/worker.js`): the wasm module is compiled once and sent
-  to one Web Worker per core; each streams 16-bit histogram deltas to the main
-  thread, flushing early if a pixel nears the u16 limit.
+  to one Web Worker per core (capped by a memory budget at large sizes); each
+  streams f32 histogram deltas to the main thread.
 - **Rendering** (`src/render.rs`): per-band density curve, a spatial colour
   field, red tint where long orbits dominate, bloom, and a per-channel
   exponential tonemap that burns dense regions through to white.
 - No wasm-bindgen: plain `extern "C"` exports (`src/ffi.rs`) and direct access
   to wasm memory from JavaScript.
 
+- **Exploring** (`Chain` in `src/sampler.rs`): zoomed views switch to
+  Metropolis-Hastings sampling. Each worker runs a chain over c that favours
+  orbits passing through the view (with occasional global jumps), and each
+  visit deposits weight 1/(points in view), so the zoomed image is still an
+  unbiased Buddhabrot, just converging far faster than uniform sampling.
+
 Presets: portrait 3:4 up to 1500×2000, landscape 1080p, 2K and 4K.
+
+## Controls
+
+Scroll to zoom about the cursor, drag to pan, double-click to zoom in
+(Shift: out), `+`/`−` zoom, `0` back to the home view. The current image is
+moved instantly while you navigate, then sampling restarts for the new view.
+`H` hides the panel, `Space` pauses, `S` saves a PNG.
 
 ## Run locally
 

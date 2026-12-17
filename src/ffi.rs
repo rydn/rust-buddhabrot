@@ -30,16 +30,42 @@ impl<T> Slot<T> {
 static SAMPLER: Slot<Sampler> = Slot::new();
 static RENDERER: Slot<Renderer> = Slot::new();
 
+/// Zoom above which samplers switch from uniform sampling to
+/// Metropolis-Hastings exploration.
+const EXPLORE_ZOOM: f64 = 1.5;
+
+/// Real-axis span of the home view; JS uses it to map the mouse to c.
+#[no_mangle]
+pub extern "C" fn view_home_span(w: u32, h: u32) -> f64 {
+    View::home_span(w as usize, h as usize)
+}
+
+#[no_mangle]
+pub extern "C" fn view_home_re() -> f64 {
+    View::HOME_RE
+}
+
 // ---------------------------------------------------------------- sampler --
 
 #[no_mangle]
-pub extern "C" fn sampler_init(w: u32, h: u32, max_iter: u32, min_iter: u32, seed_lo: u32, seed_hi: u32) -> u32 {
-    let view = View::buddha(w as usize, h as usize);
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn sampler_init(
+    w: u32,
+    h: u32,
+    max_iter: u32,
+    min_iter: u32,
+    seed_lo: u32,
+    seed_hi: u32,
+    center_re: f64,
+    center_im: f64,
+    zoom: f64,
+) -> u32 {
+    let view = View::explore(w as usize, h as usize, center_re, center_im, zoom);
     let cfg = SamplerConfig::from_max_iter(max_iter.max(16), min_iter.max(1));
     let seed = (seed_hi as u64) << 32 | seed_lo as u64;
-    // Drop the previous sampler first so its buffers can be reused.
+    // Drop the previous sampler first so its memory can be reused.
     *SAMPLER.get() = None;
-    let s = Sampler::new(view, cfg, seed);
+    let s = Sampler::new(view, cfg, seed, zoom > EXPLORE_ZOOM);
     let cells = s.grid_cells() as u32;
     *SAMPLER.get() = Some(s);
     cells
@@ -51,19 +77,13 @@ pub extern "C" fn sampler_run(samples: u32) -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn sampler_hist_ptr() -> *const u16 {
+pub extern "C" fn sampler_hist_ptr() -> *const f32 {
     SAMPLER.expect().hist.as_ptr()
 }
 
 #[no_mangle]
 pub extern "C" fn sampler_hist_len() -> u32 {
     SAMPLER.expect().hist.len() as u32
-}
-
-/// 1 when the histogram must be flushed before sampling can continue.
-#[no_mangle]
-pub extern "C" fn sampler_full() -> u32 {
-    SAMPLER.expect().full as u32
 }
 
 #[no_mangle]
@@ -89,16 +109,15 @@ pub extern "C" fn sampler_clear() {
 // --------------------------------------------------------------- renderer --
 
 #[no_mangle]
-pub extern "C" fn renderer_init(w: u32, h: u32) {
+pub extern "C" fn renderer_init(w: u32, h: u32, center_re: f64, center_im: f64, zoom: f64) {
     *RENDERER.get() = None;
-    *RENDERER.get() = Some(Renderer::new(View::buddha(w as usize, h as usize)));
+    *RENDERER.get() = Some(Renderer::new(View::explore(w as usize, h as usize, center_re, center_im, zoom)));
 }
 
 #[no_mangle]
-pub extern "C" fn renderer_input_ptr() -> *mut u16 {
+pub extern "C" fn renderer_input_ptr() -> *mut f32 {
     RENDERER.expect().input.as_mut_ptr()
 }
-
 #[no_mangle]
 pub extern "C" fn renderer_input_len() -> u32 {
     RENDERER.expect().input.len() as u32

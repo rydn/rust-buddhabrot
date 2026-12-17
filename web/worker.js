@@ -22,7 +22,7 @@ self.onmessage = (e) => {
     case 'init':
       if (!ex) ex = new WebAssembly.Instance(m.module, {}).exports;
       gen = m.gen;
-      ex.sampler_init(m.w, m.h, m.maxIter, m.minIter, m.seedLo, m.seedHi);
+      ex.sampler_init(m.w, m.h, m.maxIter, m.minIter, m.seedLo, m.seedHi, m.re, m.im, m.zoom);
       start();
       break;
     case 'pause':
@@ -52,8 +52,6 @@ function tick() {
   do {
     const c0 = t;
     ex.sampler_run(batch);
-    // A pixel is close to the u16 limit: ship the delta before continuing.
-    if (ex.sampler_full()) flush();
     t = performance.now();
     // keep each call around 3 ms so slices end on time
     const dt = t - c0;
@@ -68,7 +66,7 @@ function flush() {
   lastFlush = performance.now();
   const orbits = ex.sampler_orbits();
   if (orbits === 0) return;
-  const buf = new Uint16Array(ex.memory.buffer, ex.sampler_hist_ptr(), ex.sampler_hist_len()).slice();
+  const buf = new Float32Array(ex.memory.buffer, ex.sampler_hist_ptr(), ex.sampler_hist_len()).slice();
   const msg = {
     type: 'delta',
     gen,

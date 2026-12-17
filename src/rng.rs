@@ -36,6 +36,15 @@ impl Rng {
         (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
     }
 
+    /// Two independent standard normals (Box-Muller).
+    #[inline(always)]
+    pub fn gauss2(&mut self) -> (f64, f64) {
+        let u = 1.0 - self.f64(); // (0, 1]
+        let r = (-2.0 * u.ln()).sqrt();
+        let (s, c) = (std::f64::consts::TAU * self.f64()).sin_cos();
+        (r * c, r * s)
+    }
+
     /// Uniform in [0, n).
     #[inline(always)]
     pub fn below(&mut self, n: u32) -> u32 {
